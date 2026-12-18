@@ -12,6 +12,10 @@ if (localPropertiesFile.exists()) {
     localPropertiesFile.inputStream().use { localProperties.load(it) }
 }
 val tmdbApiKey: String = localProperties.getProperty("TMDB_API_KEY") ?: ""
+// Wyzie subtitle API key - also kept only in local.properties (not on GitHub)
+val wyzieApiKey: String = localProperties.getProperty("WYZIE_API_KEY") ?: ""
+// SubDL (backup subtitle source) key - local.properties only
+val subdlApiKey: String = localProperties.getProperty("SUBDL_API_KEY") ?: ""
 
 android {
     namespace = "com.victor.stream"
@@ -30,6 +34,8 @@ android {
 
         // Passes TMDB_API_KEY safely into your Kotlin code as BuildConfig.TMDB_API_KEY
         buildConfigField("String", "TMDB_API_KEY", "\"$tmdbApiKey\"")
+        buildConfigField("String", "WYZIE_API_KEY", "\"$wyzieApiKey\"")
+        buildConfigField("String", "SUBDL_API_KEY", "\"$subdlApiKey\"")
     }
 
     buildTypes {
@@ -68,6 +74,10 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer-hls:1.3.1")
     implementation("androidx.media3:media3-exoplayer-dash:1.3.1")
     implementation("androidx.media3:media3-ui:1.3.1")
+
+    // Google Cast (Chromecast / Google TV) for the player's cast button
+    implementation("com.google.android.gms:play-services-cast-framework:21.5.0")
+    implementation("androidx.mediarouter:mediarouter:1.7.0")
 
     // Coil for loading TMDB poster images
     implementation("io.coil-kt:coil-compose:2.6.0")

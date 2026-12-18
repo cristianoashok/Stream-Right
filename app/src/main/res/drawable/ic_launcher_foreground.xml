@@ -1,14 +1,28 @@
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
-    android:viewportWidth="108"
-    android:viewportHeight="108">
-    <!-- Rounded red tile (kept inside the adaptive-icon safe zone) -->
-    <path
-        android:fillColor="#E50914"
-        android:pathData="M42,30 L66,30 A12,12 0 0 1 78,42 L78,66 A12,12 0 0 1 66,78 L42,78 A12,12 0 0 1 30,66 L30,42 A12,12 0 0 1 42,30 Z" />
-    <!-- White play triangle -->
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M48,43 L48,65 L68,54 Z" />
+    android:viewportWidth="240"
+    android:viewportHeight="240">
+    <!-- Stream Keycap Cut Signature Brand Mark (centered inside 66% adaptive-icon safe zone) -->
+    <group
+        android:scaleX="0.86"
+        android:scaleY="0.86"
+        android:translateX="21"
+        android:translateY="21">
+        <clip-path android:pathData="M0,0 L216,0 L0,216 Z M232,0 L240,0 L240,240 L0,240 L0,232 Z" />
+        <!-- Extruded 3D bottom-right keycap edge -->
+        <path
+            android:fillColor="#E50914"
+            android:pathData="M82,48 L158,48 A34,34 0 0 1 192,82 L192,158 A34,34 0 0 1 158,192 L82,192 A34,34 0 0 1 48,158 L48,82 A34,34 0 0 1 82,48 Z" />
+        <!-- Top keycap face -->
+        <path
+            android:fillColor="#0A0A10"
+            android:strokeColor="#FFFFFF"
+            android:strokeWidth="10"
+            android:pathData="M72,40 L152,40 A32,32 0 0 1 184,72 L184,152 A32,32 0 0 1 152,184 L72,184 A32,32 0 0 1 40,152 L40,72 A32,32 0 0 1 72,40 Z" />
+        <!-- Bold slab-serif Z -->
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M80,76 L144,76 L144,90 L102,134 L130,134 L130,122 L144,122 L144,148 L80,148 L80,134 L122,90 L94,90 L94,102 L80,102 Z" />
+    </group>
 </vector>

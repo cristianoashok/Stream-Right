@@ -7,6 +7,7 @@ import android.content.Intent
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,13 +21,14 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import com.victor.stream.ui.liquidGlass
+import com.victor.stream.ui.springPress
+import com.victor.stream.ui.theme.AppTheme
+import com.victor.stream.ui.tvFocusHighlight
+import com.victor.stream.ui.whiteGlossPill
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -67,9 +69,15 @@ object DebugCapture {
     private const val MAX_LINES_IN_MEMORY = 6000
     private const val MAX_FILE_BYTES = 1_500_000L // ~1.5 MB; trimmed on open
 
-    /** Master on/off. When false, nothing new is recorded (existing log stays). */
+    private const val PREFS_NAME = "debug_capture_prefs"
+    private const val KEY_ENABLED = "capture_enabled"
+
+    /**
+     * Master on/off. OFF by default — nothing is recorded until the user
+     * turns it on in Settings. The choice is persisted across restarts.
+     */
     @Volatile
-    var enabled: Boolean = true
+    var enabled: Boolean = false
 
     private val lock = Any()
     private val buffer = ArrayDeque<String>()
@@ -80,6 +88,11 @@ object DebugCapture {
     /** Call once, early (e.g. in MainActivity.onCreate). Safe to call more than once. */
     fun attach(context: Context) {
         val app = context.applicationContext
+        enabled = try {
+            app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getBoolean(KEY_ENABLED, false)
+        } catch (_: Throwable) {
+            false
+        }
         synchronized(lock) {
             appContext = app
             try {
@@ -102,6 +115,20 @@ object DebugCapture {
         // Mark the start of a fresh run so sessions are easy to tell apart.
         appendRaw("")
         appendRaw("──────────── APP OPENED @ ${sessionStamp.format(Date())} ────────────")
+    }
+
+    /** Turn capture on/off and remember the choice. */
+    fun setEnabled(context: Context, value: Boolean) {
+        enabled = value
+        try {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_ENABLED, value)
+                .apply()
+        } catch (_: Throwable) {
+        }
+        if (value) appendRaw("--- capture turned ON by user ---")
     }
 
     private fun logFile(): File? = appContext?.let { File(it.filesDir, FILE_NAME) }
@@ -165,48 +192,57 @@ object DebugCapture {
 /** Drop this into SettingsScreen to expose the capturer. */
 @Composable
 fun DebugCaptureCard() {
+    val context = LocalContext.current
     var captureOn by remember { mutableStateOf(DebugCapture.enabled) }
     var showViewer by remember { mutableStateOf(false) }
 
-    Card(
-        colors = CardDefaults.cardColors(containerColor = Color(0xFF1B1B1B)),
-        shape = RoundedCornerShape(14.dp),
-        modifier = Modifier.fillMaxWidth()
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .liquidGlass(RoundedCornerShape(24.dp))
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Debug Capture", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-                    Text(
-                        "Records a readable timeline of what the app does (screens, play attempts, each server, errors). Survives restarts.",
-                        color = Color.Gray,
-                        fontSize = 12.sp
-                    )
-                }
-                Switch(
-                    checked = captureOn,
-                    onCheckedChange = {
-                        captureOn = it
-                        DebugCapture.enabled = it
-                    }
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Debug Capture", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.ExtraBold)
+                Text(
+                    "Records readable timeline of screens & server checks",
+                    color = AppTheme.c.textFaint,
+                    fontSize = 11.sp
                 )
             }
+            Switch(
+                checked = captureOn,
+                onCheckedChange = {
+                    captureOn = it
+                    DebugCapture.setEnabled(context, it)
+                },
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = Color.White,
+                    checkedTrackColor = AppTheme.c.accent,
+                    uncheckedThumbColor = Color.White,
+                    uncheckedTrackColor = Color(0x33FFFFFF),
+                    uncheckedBorderColor = Color(0x40FFFFFF)
+                )
+            )
+        }
 
-            Button(
-                onClick = { showViewer = true },
-                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2962FF)),
-                shape = RoundedCornerShape(10.dp),
-                modifier = Modifier.fillMaxWidth().height(44.dp)
-            ) {
-                Text("View Captured Log", color = Color.White, fontWeight = FontWeight.Bold)
-            }
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(44.dp)
+                .tvFocusHighlight(RoundedCornerShape(50))
+                .springPress()
+                .whiteGlossPill(RoundedCornerShape(50), elevation = 8.dp)
+                .clickable { showViewer = true }
+        ) {
+            Text("View Captured Log", color = Color(0xFF09090D), fontSize = 14.sp, fontWeight = FontWeight.ExtraBold)
         }
     }
 
@@ -229,9 +265,9 @@ private fun DebugLogViewer(onClose: () -> Unit) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color(0xFF0E0E0E))
-                .padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .background(Color(0xF006060A))
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -241,14 +277,20 @@ private fun DebugLogViewer(onClose: () -> Unit) {
                 Text(
                     "Captured Log (${lines.size} lines)",
                     color = Color.White,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.ExtraBold
                 )
-                OutlinedButton(
-                    onClick = onClose,
-                    modifier = Modifier.height(34.dp)
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .height(34.dp)
+                        .tvFocusHighlight(RoundedCornerShape(50))
+                        .springPress()
+                        .liquidGlass(RoundedCornerShape(50))
+                        .clickable(onClick = onClose)
+                        .padding(horizontal = 14.dp)
                 ) {
-                    Text("Close", color = Color.White, fontSize = 12.sp)
+                    Text("Close", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 }
             }
 
@@ -256,49 +298,68 @@ private fun DebugLogViewer(onClose: () -> Unit) {
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Button(
-                    onClick = {
-                        val text = DebugCapture.snapshotText()
-                        val send = Intent(Intent.ACTION_SEND).apply {
-                            type = "text/plain"
-                            putExtra(Intent.EXTRA_SUBJECT, "Stream app debug capture")
-                            putExtra(Intent.EXTRA_TEXT, text)
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(40.dp)
+                        .tvFocusHighlight(RoundedCornerShape(50))
+                        .springPress()
+                        .whiteGlossPill(RoundedCornerShape(50), elevation = 6.dp)
+                        .clickable {
+                            val text = DebugCapture.snapshotText()
+                            val send = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_SUBJECT, "Stream app debug capture")
+                                putExtra(Intent.EXTRA_TEXT, text)
+                            }
+                            context.startActivity(Intent.createChooser(send, "Share debug log"))
                         }
-                        context.startActivity(Intent.createChooser(send, "Share debug log"))
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2962FF)),
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.weight(1f).height(40.dp)
                 ) {
-                    Text("Share", color = Color.White, fontSize = 13.sp)
+                    Text("Share", color = Color(0xFF09090D), fontSize = 13.sp, fontWeight = FontWeight.ExtraBold)
                 }
-                OutlinedButton(
-                    onClick = {
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        cm?.setPrimaryClip(ClipData.newPlainText("debug log", DebugCapture.snapshotText()))
-                        Toast.makeText(context, "Copied to clipboard", Toast.LENGTH_SHORT).show()
-                    },
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.weight(1f).height(40.dp)
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(40.dp)
+                        .tvFocusHighlight(RoundedCornerShape(50))
+                        .springPress()
+                        .liquidGlass(RoundedCornerShape(50))
+                        .clickable {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("debug log", DebugCapture.snapshotText()))
+                            Toast.makeText(context, "Copied to clipboard", Toast.LENGTH_SHORT).show()
+                        }
                 ) {
-                    Text("Copy", color = Color.White, fontSize = 13.sp)
+                    Text("Copy", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 }
-                OutlinedButton(
-                    onClick = { refreshKey++ },
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.weight(1f).height(40.dp)
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(40.dp)
+                        .tvFocusHighlight(RoundedCornerShape(50))
+                        .springPress()
+                        .liquidGlass(RoundedCornerShape(50))
+                        .clickable { refreshKey++ }
                 ) {
-                    Text("Refresh", color = Color.White, fontSize = 13.sp)
+                    Text("Refresh", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 }
-                OutlinedButton(
-                    onClick = {
-                        DebugCapture.clear()
-                        refreshKey++
-                    },
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.weight(1f).height(40.dp)
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(40.dp)
+                        .tvFocusHighlight(RoundedCornerShape(50))
+                        .springPress()
+                        .liquidGlass(RoundedCornerShape(50))
+                        .clickable {
+                            DebugCapture.clear()
+                            refreshKey++
+                        }
                 ) {
-                    Text("Clear", color = Color(0xFFFF6E6E), fontSize = 13.sp)
+                    Text("Clear", color = Color(0xFFFF6E6E), fontSize = 13.sp, fontWeight = FontWeight.Bold)
                 }
             }
 
@@ -306,8 +367,8 @@ private fun DebugLogViewer(onClose: () -> Unit) {
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
-                    .border(1.dp, Color(0xFF2A2A2A), RoundedCornerShape(8.dp))
-                    .padding(8.dp)
+                    .liquidGlass(RoundedCornerShape(20.dp))
+                    .padding(12.dp)
             ) {
                 if (lines.isEmpty()) {
                     Text(

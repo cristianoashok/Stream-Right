@@ -1098,6 +1098,36 @@ class CatalogRepository(
                 if (!aniAuth.token.isNullOrBlank()) {
                     val bridged = idBridge.resolveIds(media, 1)
                     val aniId = bridged.anilistId ?: media.anilistId ?: return@withContext
+                    if (!inWatchlist && watchedEpisode == null) {
+                        // Removed from Watch Later: delete the AniList entry, but only if it is
+                        // still just "Planning" (never wipe real watching/completed progress).
+                        val lookup = JsonObject().apply {
+                            addProperty(
+                                "query",
+                                "query (${'$'}id: Int) { Media(id: ${'$'}id) { mediaListEntry { id status } } }"
+                            )
+                            add("variables", JsonObject().apply { addProperty("id", aniId) })
+                        }
+                        val entry = NetworkApis.aniList.postGraphQl("Bearer ${aniAuth.token}", lookup)
+                            .getAsJsonObject("data")
+                            ?.getAsJsonObject("Media")
+                            ?.get("mediaListEntry")
+                            ?.takeIf { it.isJsonObject }
+                            ?.asJsonObject
+                        val entryId = entry?.get("id")?.asInt
+                        val entryStatus = entry?.get("status")?.asString
+                        if (entryId != null && entryStatus == "PLANNING") {
+                            val delete = JsonObject().apply {
+                                addProperty(
+                                    "query",
+                                    "mutation (${'$'}id: Int) { DeleteMediaListEntry(id: ${'$'}id) { deleted } }"
+                                )
+                                add("variables", JsonObject().apply { addProperty("id", entryId) })
+                            }
+                            NetworkApis.aniList.postGraphQl("Bearer ${aniAuth.token}", delete)
+                        }
+                        return@withContext
+                    }
                     val status = if (watchedEpisode != null && watchedEpisode > 0) "CURRENT" else "PLANNING"
                     val mutation = """
                         mutation (${'$'}mediaId: Int, ${'$'}status: MediaListStatus, ${'$'}progress: Int) {
@@ -1136,23 +1166,30 @@ class CatalogRepository(
 
     // --- Subtitles (Wyzie) & Intro/Outro Skip Segments (AniSkip + TheIntroDB) ---
 
+    // Same title/episode is looked up twice per play (resolver + player): reuse the result
+    private val wyzieResultCache = ConcurrentHashMap<String, Pair<Long, List<SubtitleTrack>>>()
+
     suspend fun fetchSubtitlesForMedia(media: MediaItemModel, episode: EpisodeRef?): List<SubtitleTrack> = withContext(Dispatchers.IO) {
         val cleanTmdbId = media.tmdbId ?: (if (media.id >= 100_000_000) media.id - 100_000_000 else media.id)
         if (cleanTmdbId <= 0) return@withContext emptyList()
         val s = (episode?.seasonNumber ?: 1).coerceAtLeast(1)
         val e = (episode?.episodeNumber ?: 1).coerceAtLeast(1)
-
-        val endpoints = if (media.isSeries) {
-            listOf(
-                "https://sub.wyzie.ru/search?id=$cleanTmdbId&season=$s&episode=$e",
-                "https://sub.wyzie.ru/search?id=$cleanTmdbId&season=$s&episode=$e&source=all"
-            )
-        } else {
-            listOf(
-                "https://sub.wyzie.ru/search?id=$cleanTmdbId",
-                "https://sub.wyzie.ru/search?id=$cleanTmdbId&source=all"
-            )
+        val cacheKey = "${if (media.isSeries) "tv" else "mv"}-$cleanTmdbId-$s-$e"
+        wyzieResultCache[cacheKey]?.let { (at, cached) ->
+            if (System.currentTimeMillis() - at < 30 * 60_000L) return@withContext cached
         }
+
+        // Wyzie requires an API key on every request (from local.properties -> BuildConfig)
+        val wyzieKey = BuildConfig.WYZIE_API_KEY
+        val keyParam = if (wyzieKey.isNotBlank()) "&key=" + java.net.URLEncoder.encode(wyzieKey, "UTF-8") else ""
+        // Ask for English first (big catalogues used to push English past the result cap);
+        // only if there's none, ask once more for every language. 1 request per search.
+        val base = if (media.isSeries) {
+            "https://sub.wyzie.ru/search?id=$cleanTmdbId&season=$s&episode=$e$keyParam"
+        } else {
+            "https://sub.wyzie.ru/search?id=$cleanTmdbId$keyParam"
+        }
+        val endpoints = listOf("$base&language=en", base)
 
         val tracks = mutableListOf<SubtitleTrack>()
         for (urlStr in endpoints) {
@@ -1164,12 +1201,19 @@ class CatalogRepository(
                     setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36")
                     setRequestProperty("Accept", "application/json, text/plain, */*")
                 }
-                if (conn.responseCode in 200..299) {
+                val wyzieCode = conn.responseCode
+                if (wyzieCode !in 200..299) {
+                    Logger.w("Subtitles", "Wyzie HTTP $wyzieCode (key set: ${wyzieKey.isNotBlank()})")
+                }
+                if (wyzieCode in 200..299) {
                     val body = conn.inputStream.bufferedReader().use { it.readText() }.trim()
+                    if (!body.startsWith("[")) {
+                        Logger.w("Subtitles", "Wyzie returned no list (key set: ${wyzieKey.isNotBlank()}): ${body.take(120)}")
+                    }
                     if (body.startsWith("[")) {
                         val arr = JSONArray(body)
                         val seenCounts = mutableMapOf<String, Int>()
-                        for (i in 0 until minOf(arr.length(), 25)) {
+                        for (i in 0 until minOf(arr.length(), 40)) {
                             val obj = arr.getJSONObject(i)
                             val subUrl = obj.optString("url", "")
                             val lang = obj.optString("language", "en").lowercase()
@@ -1178,7 +1222,7 @@ class CatalogRepository(
                             if (subUrl.startsWith("http")) {
                                 val c = (seenCounts[disp] ?: 0) + 1
                                 seenCounts[disp] = c
-                                val label = if (c == 1) disp else "$disp #$c"
+                                val label = if (c == 1) "$disp \u00B7 Wyzie" else "$disp \u00B7 Wyzie #$c"
                                 tracks.add(SubtitleTrack(subUrl, label, lang, fmt))
                             }
                         }
@@ -1186,7 +1230,10 @@ class CatalogRepository(
                 }
             } catch (_: Exception) {}
         }
-        tracks.sortedWith(compareByDescending<SubtitleTrack> { it.language.startsWith("en") }.thenBy { it.label })
+        Logger.i("Subtitles", "Wyzie found ${tracks.size} subtitle(s) for ${media.title}")
+        val sorted = tracks.sortedWith(compareByDescending<SubtitleTrack> { it.language.startsWith("en") }.thenBy { it.label })
+        if (sorted.isNotEmpty()) wyzieResultCache[cacheKey] = System.currentTimeMillis() to sorted
+        sorted
     }
 
     suspend fun fetchSkipSegments(

@@ -5,8 +5,13 @@ import com.victor.stream.data.CatalogRepository
 import com.victor.stream.data.PrefsStore
 import com.victor.stream.data.SessionStore
 import com.victor.stream.domain.ResolveStreamUseCase
+import com.victor.stream.domain.ResolvedStream
+import com.victor.stream.domain.ResolverEvent
 import com.victor.stream.domain.ServerFailoverUseCase
 import com.victor.stream.domain.StreamResolver
+import com.victor.stream.download.DownloadManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.victor.stream.providers.CandidatePlanner
 import com.victor.stream.providers.IdBridge
 import com.victor.stream.providers.ProviderRegistry
@@ -45,6 +50,9 @@ object ServiceLocator {
         private set
 
     lateinit var serverFailoverUseCase: ServerFailoverUseCase
+        private set
+
+    lateinit var downloadManager: DownloadManager
         private set
 
     fun init(context: Context) {
@@ -88,6 +96,37 @@ object ServiceLocator {
                 streamCache = streamCache,
                 providerRegistry = providerRegistry
             )
+
+            downloadManager = DownloadManager(appContext).apply {
+                episodeStreamResolver = { targetMedia, targetEpisode, preferredProviderId ->
+                    val cached = resolveStreamUseCase.getCachedStream(
+                        targetMedia.id,
+                        targetEpisode,
+                        preferredProviderId
+                    )
+                    if (cached != null) {
+                        cached
+                    } else {
+                        withContext(Dispatchers.Main) {
+                            val plan = resolveStreamUseCase.buildPlan(media = targetMedia, episode = targetEpisode)
+                            val ordered = plan.candidates.sortedByDescending { it.providerId == preferredProviderId }
+                            val prioritizedPlan = plan.copy(
+                                candidates = ordered,
+                                preferredProviderId = preferredProviderId
+                            )
+                            var captured: ResolvedStream? = null
+                            runCatching {
+                                resolveStreamUseCase.resolve(prioritizedPlan, harvestAll = false).collect { ev ->
+                                    if (ev is ResolverEvent.Captured && captured == null) {
+                                        captured = ev.stream
+                                    }
+                                }
+                            }
+                            captured
+                        }
+                    }
+                }
+            }
 
             initialized = true
         }

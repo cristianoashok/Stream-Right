@@ -48,11 +48,12 @@ data class VideoQualityOption(
 )
 
 val VIDEO_QUALITY_OPTIONS = listOf(
-    VideoQualityOption("High Quality (1080p)", "1080p HD", 3840, 2160, true),
-    VideoQualityOption("720p HD", "720p", 1280, 720, false),
-    VideoQualityOption("480p SD", "480p", 854, 480, false),
-    VideoQualityOption("360p Data Saver", "360p", 640, 360, false),
-    VideoQualityOption("Auto", "Auto", Int.MAX_VALUE, Int.MAX_VALUE, false)
+    VideoQualityOption("Highest Quality (Up to 4K)", "Highest", Int.MAX_VALUE, Int.MAX_VALUE, true),
+    VideoQualityOption("1080p HD", "1080p", 1920, 1080, true),
+    VideoQualityOption("720p HD", "720p", 1280, 720, true),
+    VideoQualityOption("480p SD", "480p", 854, 480, true),
+    VideoQualityOption("360p Data Saver", "360p", 640, 360, true),
+    VideoQualityOption("Auto (Adaptive)", "Auto", Int.MAX_VALUE, Int.MAX_VALUE, false)
 )
 
 data class PlayerUiState(
@@ -66,10 +67,13 @@ data class PlayerUiState(
     val availableSubtitles: List<SubtitleTrack> = emptyList(),
     val selectedSubtitleIndex: Int = 0, // -1 = Off, -2 = Embedded, >= 0 = External
     val hasEmbeddedCaptions: Boolean = false,
+    val availableQualities: List<VideoQualityOption> = VIDEO_QUALITY_OPTIONS,
     val selectedQuality: VideoQualityOption = VIDEO_QUALITY_OPTIONS.first(),
+    val currentVideoResolutionLabel: String? = null,
     val playbackSpeed: Float = 1.0f,
     val selectedAudioMode: String = "Default (Original Audio)",
     val resizeMode: Int = AspectRatioFrameLayout.RESIZE_MODE_FIT,
+    val isSeekable: Boolean = true,
     val activeSkipSegment: SkipSegmentModel? = null,
     val playerErrorMessage: String? = null
 )
@@ -151,8 +155,19 @@ class PlaybackController(
         .setConnectTimeoutMs(15_000)
         .setReadTimeoutMs(15_000)
 
+    private val extractorsFactory = androidx.media3.extractor.DefaultExtractorsFactory()
+        .setConstantBitrateSeekingEnabled(true)
+        .setConstantBitrateSeekingAlwaysEnabled(true)
+        .setTsExtractorTimestampSearchBytes(1_500_000)
+
     val exoPlayer: ExoPlayer = ExoPlayer.Builder(context.applicationContext)
-        .setMediaSourceFactory(DefaultMediaSourceFactory(context.applicationContext).setDataSourceFactory(httpDataSourceFactory))
+        .setMediaSourceFactory(
+            DefaultMediaSourceFactory(context.applicationContext, extractorsFactory).setDataSourceFactory(
+                // DefaultDataSource: http(s) goes to httpDataSourceFactory exactly as before;
+                // file:// is added so local downloads and unzipped backup subtitles (SubDL) can be loaded
+                androidx.media3.datasource.DefaultDataSource.Factory(context.applicationContext, httpDataSourceFactory)
+            )
+        )
         .build()
 
     private var currentMedia: MediaItemModel? = null
@@ -207,9 +222,89 @@ class PlaybackController(
             } ?: -1
             return if (byLang >= 0) byLang to list[byLang] else -1 to null
         }
-        // Auto: English if we have it, otherwise Off (don't guess a foreign language)
-        val enIdx = list.indexOfFirst { isEnglish(it) }
+        // Auto: English if we have it, otherwise Off (don't guess a foreign language).
+        // Only trust tracks whose content was checked (SubtitleVerifier) or that come from
+        // the subtitle API - page-scraped links are often other languages or thumbnails.
+        val enIdx = list.indexOfFirst {
+            SubtitleVerifier.isConfirmedEnglish(it.url) ||
+                (isEnglish(it) && it.url.contains("wyzie", ignoreCase = true)) ||
+                SubtitleVerifier.isUnreadableButNamedEnglish(it)
+        }
         return if (enIdx >= 0) enIdx to list[enIdx] else -1 to null
+    }
+
+    private fun formatResolutionShort(width: Int, height: Int): String = when {
+        width >= 3500 || height >= 2000 -> "${height}p 4K"
+        width >= 2400 || height >= 1350 -> "${height}p 2K"
+        width >= 1800 || height >= 1000 -> if (height >= 1000) "1080p HD" else "${height}p HD"
+        width >= 1150 || height >= 700 -> if (height >= 700) "720p HD" else "${height}p HD"
+        else -> "${height}p"
+    }
+
+    private fun formatResolutionLong(width: Int, height: Int, bitrate: Int): String {
+        val base = when {
+            width >= 3500 || height >= 2000 -> "4K (${height}p)"
+            width >= 2400 || height >= 1350 -> "2K (${height}p)"
+            width >= 1800 || height >= 1000 -> if (height in 1070..1090) "1080p HD" else "1080p (${height}p)"
+            width >= 1150 || height >= 700 -> if (height in 710..730) "720p HD" else "720p (${height}p)"
+            else -> "${height}p"
+        }
+        return if (bitrate > 0) {
+            val mbps = bitrate / 1_000_000f
+            val rateStr = if (mbps >= 1f) String.format(java.util.Locale.US, "%.1f Mbps", mbps) else "${bitrate / 1000} kbps"
+            "$base · $rateStr"
+        } else {
+            base
+        }
+    }
+
+    private fun extractVideoQualities(tracks: Tracks): Pair<List<VideoQualityOption>, String?> {
+        data class RawTrack(val w: Int, val h: Int, val bitrate: Int, val supported: Boolean, val selected: Boolean)
+        val raw = mutableListOf<RawTrack>()
+        var activeRes: String? = null
+
+        tracks.groups.forEach { group ->
+            if (group.type == C.TRACK_TYPE_VIDEO) {
+                for (i in 0 until group.length) {
+                    val fmt = group.getTrackFormat(i)
+                    if (fmt.width > 0 && fmt.height > 0) {
+                        val selected = group.isTrackSelected(i)
+                        if (selected) {
+                            activeRes = formatResolutionShort(fmt.width, fmt.height)
+                        }
+                        raw.add(
+                            RawTrack(
+                                w = fmt.width,
+                                h = fmt.height,
+                                bitrate = fmt.bitrate.coerceAtLeast(0),
+                                supported = group.isTrackSupported(i),
+                                selected = selected
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        if (raw.isEmpty()) return emptyList<VideoQualityOption>() to activeRes
+        val usable = raw.filter { it.supported }.ifEmpty { raw }
+        val sortedUnique = usable
+            .groupBy { "${it.w}x${it.h}" }
+            .values
+            .mapNotNull { g -> g.maxByOrNull { it.bitrate } }
+            .sortedWith(compareByDescending<RawTrack> { it.w }.thenByDescending { it.h }.thenByDescending { it.bitrate })
+
+        val options = sortedUnique.map { tr ->
+            VideoQualityOption(
+                label = formatResolutionLong(tr.w, tr.h, tr.bitrate),
+                shortLabel = formatResolutionShort(tr.w, tr.h),
+                maxWidth = tr.w,
+                maxHeight = tr.h,
+                forceHighest = true
+            )
+        } + VideoQualityOption("Auto (Adaptive)", "Auto", Int.MAX_VALUE, Int.MAX_VALUE, false)
+
+        return options to activeRes
     }
 
     private val playerListener = object : Player.Listener {
@@ -228,7 +323,28 @@ class PlaybackController(
 
         override fun onTracksChanged(tracks: Tracks) {
             val hasEmbedded = tracks.groups.any { it.type == C.TRACK_TYPE_TEXT && it.length > 0 }
-            _state.update { it.copy(hasEmbeddedCaptions = hasEmbedded) }
+            val (detectedQualities, activeResLabel) = extractVideoQualities(tracks)
+            _state.update { cur ->
+                val options = if (detectedQualities.isNotEmpty()) detectedQualities else VIDEO_QUALITY_OPTIONS
+                val matchedSelection = when {
+                    cur.selectedQuality.label.startsWith("Auto", true) ->
+                        options.lastOrNull { !it.forceHighest } ?: cur.selectedQuality
+                    cur.selectedQuality.label.startsWith("Highest", true) ||
+                        cur.selectedQuality.maxHeight == Int.MAX_VALUE ->
+                        options.firstOrNull { it.forceHighest } ?: options.first()
+                    else -> options.firstOrNull {
+                        it.maxWidth == cur.selectedQuality.maxWidth &&
+                            it.maxHeight == cur.selectedQuality.maxHeight &&
+                            it.forceHighest == cur.selectedQuality.forceHighest
+                    } ?: cur.selectedQuality
+                }
+                cur.copy(
+                    hasEmbeddedCaptions = hasEmbedded,
+                    availableQualities = options,
+                    selectedQuality = matchedSelection,
+                    currentVideoResolutionLabel = activeResLabel ?: cur.currentVideoResolutionLabel
+                )
+            }
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -239,7 +355,21 @@ class PlaybackController(
                 )
             }
             if (playbackState == Player.STATE_READY) {
-                _state.update { it.copy(playerErrorMessage = null, durationMs = exoPlayer.duration.coerceAtLeast(0L)) }
+                val dur = exoPlayer.duration.coerceAtLeast(0L)
+                val seekable = exoPlayer.isCurrentMediaItemSeekable
+                Logger.i(
+                    tag,
+                    "STATE_READY durMs=$dur seekable=$seekable dynamic=${exoPlayer.isCurrentMediaItemDynamic} " +
+                        "canSeek=${exoPlayer.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)} " +
+                        "url=$currentStreamUrl"
+                )
+                _state.update {
+                    it.copy(
+                        playerErrorMessage = null,
+                        durationMs = dur,
+                        isSeekable = seekable
+                    )
+                }
                 onPlaybackReady()
             } else if (playbackState == Player.STATE_ENDED) {
                 onEpisodeEnded()
@@ -313,7 +443,7 @@ class PlaybackController(
         episodeTitle: String? = null
     ) {
         val mergedSubs = sortSubsEnglishFirst(
-            (stream.subtitles + _state.value.availableSubtitles).distinctBy { it.url }
+            SubtitleVerifier.apply((stream.subtitles + _state.value.availableSubtitles).distinctBy { it.url })
         )
         val (selectedIdx, activeSub) = resolveSubtitleSelection(mergedSubs)
 
@@ -361,6 +491,8 @@ class PlaybackController(
                 activeProviderId = stream.providerId,
                 availableSubtitles = mergedSubs,
                 selectedSubtitleIndex = selectedIdx,
+                availableQualities = VIDEO_QUALITY_OPTIONS,
+                currentVideoResolutionLabel = null,
                 playerErrorMessage = null
             )
         }
@@ -415,7 +547,7 @@ class PlaybackController(
 
     fun updateSubtitlesList(newSubtitles: List<SubtitleTrack>) {
         val merged = sortSubsEnglishFirst(
-            (newSubtitles + _state.value.availableSubtitles).distinctBy { it.url }
+            SubtitleVerifier.apply((newSubtitles + _state.value.availableSubtitles).distinctBy { it.url })
         )
         if (merged.size == _state.value.availableSubtitles.size &&
             merged.map { it.url } == _state.value.availableSubtitles.map { it.url }
@@ -427,6 +559,23 @@ class PlaybackController(
         // If the track that SHOULD be showing (e.g. the English one that just loaded from
         // the subtitle API, after we first started on a non-English resolver track) isn't the
         // one currently loaded, switch to it now.
+        if (activeSub != null && activeSub.url != currentSubtitleUrl) {
+            loadSubtitleIntoPlayer(activeSub)
+        } else {
+            applyTrackSelectionParameters()
+        }
+    }
+
+    /**
+     * Re-applies subtitle checks (called when [SubtitleVerifier] finished looking at files):
+     * relabels languages, drops fake tracks and switches to real English if it's now known.
+     */
+    fun refreshSubtitles() {
+        val current = _state.value.availableSubtitles
+        if (current.isEmpty()) return
+        val cleaned = sortSubsEnglishFirst(SubtitleVerifier.apply(current).distinctBy { it.url })
+        val (idx, activeSub) = resolveSubtitleSelection(cleaned)
+        _state.update { it.copy(availableSubtitles = cleaned, selectedSubtitleIndex = idx) }
         if (activeSub != null && activeSub.url != currentSubtitleUrl) {
             loadSubtitleIntoPlayer(activeSub)
         } else {
@@ -473,7 +622,9 @@ class PlaybackController(
     }
 
     fun seekTo(positionMs: Long) {
-        exoPlayer.seekTo(positionMs.coerceAtLeast(0L))
+        val clamped = positionMs.coerceAtLeast(0L)
+        exoPlayer.seekTo(clamped)
+        _state.update { it.copy(currentPositionMs = clamped) }
     }
 
     /** Called when the viewer taps a caption option in the menu. */

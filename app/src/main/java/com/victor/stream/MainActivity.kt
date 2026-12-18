@@ -4,6 +4,14 @@ import android.os.Bundle
 import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
@@ -31,6 +39,8 @@ import com.victor.stream.ui.SearchScreen
 import com.victor.stream.ui.SettingsScreen
 import com.victor.stream.ui.RemoteKeyRouter
 import com.victor.stream.ui.TvFocusMemory
+import com.victor.stream.ui.BrandCollectionScreen
+import com.victor.stream.ui.theme.AppTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.withContext
@@ -41,14 +51,23 @@ class MainActivity : ComponentActivity() {
         setTheme(R.style.Theme_Stream)
         super.onCreate(savedInstanceState)
         ServiceLocator.init(applicationContext)
+        AppTheme.init(applicationContext)
         DebugCapture.attach(applicationContext)
         (ServiceLocator.streamResolver as? WebViewStreamResolver)?.attachHostToActivity(this)
 
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) {
+            val theme = AppTheme.c
+            MaterialTheme(
+                colorScheme = darkColorScheme(
+                    primary = theme.accent,
+                    secondary = theme.accent,
+                    background = theme.background,
+                    surface = theme.surface
+                )
+            ) {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
-                    color = Color(0xFF121212)
+                    color = theme.background
                 ) {
                     AppNavHost()
                 }
@@ -151,9 +170,37 @@ fun AppNavHost() {
     NavHost(
         navController = navController,
         startDestination = "main",
+        // Smooth shared-style fade + scale + slide screen transitions
+        enterTransition = {
+            fadeIn(animationSpec = tween(320)) +
+                scaleIn(
+                    initialScale = 0.94f,
+                    animationSpec = spring(dampingRatio = 0.78f, stiffness = 400f)
+                ) +
+                slideInHorizontally(
+                    initialOffsetX = { it / 16 },
+                    animationSpec = spring(dampingRatio = 0.82f, stiffness = 380f)
+                )
+        },
+        exitTransition = {
+            fadeOut(animationSpec = tween(220)) +
+                scaleOut(targetScale = 0.97f, animationSpec = tween(220))
+        },
+        popEnterTransition = {
+            fadeIn(animationSpec = tween(300)) +
+                scaleIn(
+                    initialScale = 0.96f,
+                    animationSpec = spring(dampingRatio = 0.8f, stiffness = 400f)
+                )
+        },
+        popExitTransition = {
+            fadeOut(animationSpec = tween(220)) +
+                scaleOut(targetScale = 0.94f, animationSpec = tween(220)) +
+                slideOutHorizontally(targetOffsetX = { it / 14 }, animationSpec = tween(220))
+        },
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xFF121212))
+            .background(AppTheme.c.background)
     ) {
         composable("main") {
             HomeScreenWithSidebar(
@@ -173,6 +220,9 @@ fun AppNavHost() {
                 anilistPlanningList = anilistPlanningList,
                 tmdbWatchlistMovies = tmdbWatchlistMovies,
                 tmdbWatchlistSeries = tmdbWatchlistSeries,
+                onOpenBrand = { key ->
+                    navController.navigate("brand/$key") { launchSingleTop = true }
+                },
                 onOpenSearchScreen = {
                     if (navController.currentDestination?.route != "search") {
                         navController.navigate("search") { launchSingleTop = true }
@@ -185,12 +235,27 @@ fun AppNavHost() {
                 },
                 onMediaClick = { item -> openDetailsForMedia(item) },
                 onContinueClick = { entry -> openDetailsForMedia(entry.media) },
+                onPlayOfflineSession = { session ->
+                    ServiceLocator.sessionStore.put(session)
+                    navController.navigate("player/${session.id}") { launchSingleTop = true }
+                },
                 onOpenGenre = { type, genre ->
                     navController.navigate("searchGenre/$type/${android.net.Uri.encode(genre)}") {
                         launchSingleTop = true
                     }
                 },
                 focusMemory = homeFocusMemory
+            )
+        }
+
+        composable(
+            route = "brand/{key}",
+            arguments = listOf(navArgument("key") { type = NavType.StringType })
+        ) { backStackEntry ->
+            BrandCollectionScreen(
+                brandKey = backStackEntry.arguments?.getString("key") ?: "",
+                onBack = { navController.navigateBackSafely() },
+                onMediaClick = { item -> openDetailsForMedia(item) }
             )
         }
 
@@ -251,6 +316,11 @@ fun AppNavHost() {
                     navController.navigate("company/$companyId/${android.net.Uri.encode(companyName)}") {
                         launchSingleTop = true
                     }
+                },
+                onOpenMedia = { item ->
+                    // "More like this": push a fresh details page on top
+                    catalogRepo.putMedia(item)
+                    navController.navigate("details/${item.id}")
                 }
             )
         }

@@ -6,20 +6,21 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
-import android.graphics.Color as AndroidColor
-import android.graphics.drawable.Drawable
-import android.graphics.drawable.GradientDrawable
-import android.util.TypedValue
 import android.view.KeyEvent
-import android.view.Gravity
-import android.view.View
-import android.view.ViewGroup
 import android.view.WindowManager
-import android.widget.LinearLayout
-import android.widget.TextView
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import com.victor.stream.cast.CastController
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.async
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
@@ -28,22 +29,42 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AspectRatio
+import androidx.compose.material.icons.filled.ClosedCaption
+import androidx.compose.material.icons.filled.Forward10
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Replay10
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import java.util.WeakHashMap
 import kotlin.math.abs
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
@@ -54,8 +75,12 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.media3.common.Player
+import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
+import androidx.media3.ui.SubtitleView
 import com.victor.stream.di.ServiceLocator
 import com.victor.stream.domain.EpisodeRef
 import com.victor.stream.domain.PlayOrigin
@@ -86,21 +111,6 @@ private fun formatPlayerTime(ms: Long): String {
     val m = (totalSec % 3600) / 60
     val sec = totalSec % 60
     return if (h > 0) String.format("%d:%02d:%02d", h, m, sec) else String.format("%d:%02d", m, sec)
-}
-
-/**
- * Soft, shadow-like highlight used to show which player button the remote is on.
- * Deliberately NOT a hard white box (that read like a rendering bug) — just a
- * faint rounded glow behind the icon.
- */
-private fun playerFocusRing(context: Context): GradientDrawable {
-    val density = context.resources.displayMetrics.density
-    return GradientDrawable().apply {
-        shape = GradientDrawable.RECTANGLE
-        // Large radius so round icon buttons get a round (pill) highlight, not a square
-        cornerRadius = 100f * density
-        setColor(0x26FFFFFF) // ~15% white: a gentle shadow, no border
-    }
 }
 
 @Composable
@@ -156,11 +166,12 @@ fun PlayerScreen(
     }
 
     var controllerVisible by remember { mutableStateOf(true) }
-    // Reference to the ExoPlayer view so remote keys can show/hide its control bar
-    val playerViewHolder = remember { arrayOfNulls<PlayerView>(1) }
-    // Player buttons we've already given a focus ring (and their original backgrounds)
-    val styledViews = remember { WeakHashMap<View, Drawable?>() }
+    var controllerInteractionTick by remember { mutableIntStateOf(0) }
+    var isScrubbing by remember { mutableStateOf(false) }
+    var scrubPositionMs by remember { mutableLongStateOf(0L) }
+    val playPauseFocusRequester = remember { FocusRequester() }
     val sheetFirstFocus = remember { FocusRequester() }
+    var controlsHaveFocus by remember { mutableStateOf(false) }
     var showRightSettingsSheet by remember { mutableStateOf(false) }
     var settingsTab by remember { mutableStateOf("Main") }
     var statusToastLabel by remember { mutableStateOf<String?>(null) }
@@ -194,6 +205,7 @@ fun PlayerScreen(
             statusToastLabel = null
         }
     }
+
 
     DisposableEffect(activity) {
         val prevOrientation = activity?.requestedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -376,7 +388,7 @@ fun PlayerScreen(
             },
             onPlaybackReady = {
                 // Once main playback is ready, harvest remaining servers in the background for 0ms instant switching
-                if (backgroundHarvestJob == null && !isResolvingOverlay) {
+                if (backgroundHarvestJob == null && !isResolvingOverlay && !activeSession.stream.streamUrl.startsWith("file://")) {
                     val remaining = activeSession.plan.candidates.filter {
                         it.providerId != activeSession.stream.providerId &&
                                 it.providerId !in activeSession.failedProviderIds
@@ -402,7 +414,105 @@ fun PlayerScreen(
 
     val playerState by playbackController.state.collectAsState()
 
-    KeepScreenAwake(enabled = isTv || playerState.isPlaying || playerState.isBuffering || isResolvingOverlay)
+    // ---- Subtitle check: look inside each subtitle file (real subtitle? which language?) ----
+    val subtitleUrls = playerState.availableSubtitles.map { it.url }
+    LaunchedEffect(subtitleUrls) {
+        val pending = playerState.availableSubtitles
+            .filter { !com.victor.stream.player.SubtitleVerifier.isVerified(it.url) }
+            // Wyzie files are already labelled by a subtitle database; checking them would
+            // only use up the free daily request allowance
+            .filter { !it.url.contains("wyzie", ignoreCase = true) && !it.url.startsWith("file:") }
+            .take(15)
+        if (pending.isEmpty()) return@LaunchedEffect
+        val headers = activeSession.stream.headers
+        withContext(Dispatchers.IO) {
+            pending.map { track ->
+                async { com.victor.stream.player.SubtitleVerifier.verify(track, headers) }
+            }.awaitAll()
+        }
+        playbackController.refreshSubtitles()
+    }
+
+    // ---- Backup subtitles (SubDL): used when nothing else has English ----
+    var subdlSearching by remember { mutableStateOf(false) }
+    fun hasUsableEnglish(): Boolean = playbackController.state.value.availableSubtitles.any {
+        com.victor.stream.player.SubtitleVerifier.isConfirmedEnglish(it.url) ||
+            (it.url.contains("wyzie", ignoreCase = true) && (it.language.startsWith("en", true) || it.label.contains("English", true)))
+    }
+    fun searchSubDl(manual: Boolean) {
+        if (subdlSearching) return
+        subdlSearching = true
+        scope.launch {
+            val found = com.victor.stream.player.SubDlSubtitles.fetch(
+                context = context,
+                media = media,
+                episode = activeEpisode,
+                maxFiles = if (manual) 5 else 3
+            )
+            subdlSearching = false
+            if (found.isNotEmpty()) {
+                playbackController.updateSubtitlesList(found)
+                if (manual) statusToastLabel = "Added ${found.size} subtitle(s) from SubDL"
+            } else if (manual) {
+                statusToastLabel = "No English subtitles on SubDL for this one"
+            }
+        }
+    }
+    LaunchedEffect(media.id, activeEpisode?.seasonNumber, activeEpisode?.episodeNumber) {
+        if (!com.victor.stream.player.SubDlSubtitles.isConfigured || media.isAnime) return@LaunchedEffect
+        // Give Wyzie and the page subtitles a few seconds first
+        delay(6000L)
+        if (!hasUsableEnglish()) searchSubDl(manual = false)
+    }
+
+    // ---- Casting (Chromecast / Google TV through the phone relay) ----
+    val castAvailable = remember(context) { !isTv && CastController.isAvailable(context) }
+    var showCastPicker by remember { mutableStateOf(false) }
+    val castState = CastController.state
+    val isCasting = castState !is CastController.State.Idle
+    // Android 17+: talking to devices on the Wi-Fi needs the "local network" permission
+    val localNetworkPermission = "android.permission.ACCESS_LOCAL_NETWORK"
+    val localNetworkLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) showCastPicker = true
+        else statusToastLabel = "Allow local network access to cast"
+    }
+    val openCastPicker: () -> Unit = {
+        if (android.os.Build.VERSION.SDK_INT >= 37 &&
+            ContextCompat.checkSelfPermission(context, localNetworkPermission) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            localNetworkLauncher.launch(localNetworkPermission)
+        } else {
+            showCastPicker = true
+        }
+    }
+    // Once connected, hand the current video (and position) to the TV and pause the phone
+    LaunchedEffect(castState, activeSession.id) {
+        if (castState is CastController.State.Connected && CastController.loadedSessionId != activeSession.id) {
+            val player = playbackController.exoPlayer
+            val pos = player.currentPosition.coerceAtLeast(0L)
+            player.pause()
+            if (!CastController.load(activeSession, pos)) {
+                statusToastLabel = CastController.lastError ?: "Couldn't cast this video"
+                CastController.stop()
+            }
+        }
+    }
+    // Keep the phone silent while the TV plays
+    LaunchedEffect(isCasting) {
+        while (isCasting) {
+            if (playbackController.exoPlayer.isPlaying) playbackController.exoPlayer.pause()
+            delay(1000L)
+        }
+    }
+    // Leaving the player ends casting (the relay lives with this screen)
+    DisposableEffect(Unit) {
+        onDispose {
+            if (CastController.state !is CastController.State.Idle) CastController.stop()
+        }
+    }
+
+    // Stay awake while casting too: the phone relays the video to the TV
+    KeepScreenAwake(enabled = isTv || isCasting || playerState.isPlaying || playerState.isBuffering || isResolvingOverlay)
 
     // Prepare initial stream and load metadata subtitles + skip segments
     LaunchedEffect(activeSession.id, activeSession.stream.streamUrl) {
@@ -412,6 +522,8 @@ fun PlayerScreen(
             startAtMs = activeSession.startAtMs,
             episodeTitle = activeEpisode?.title
         )
+        controllerVisible = true
+        controllerInteractionTick++
     }
 
     LaunchedEffect(media.id, activeEpisode?.seasonNumber, activeEpisode?.episodeNumber) {
@@ -479,28 +591,64 @@ fun PlayerScreen(
             !isResolvingOverlay &&
             !showRightSettingsSheet
 
+    fun bumpControlsTimer() {
+        controllerVisible = true
+        controllerInteractionTick++
+    }
+
+    fun performSeekTo(targetMs: Long) {
+        val player = playbackController.exoPlayer
+        val duration = player.duration.takeIf { it > 0L }
+            ?: playerState.durationMs.takeIf { it > 0L }
+            ?: Long.MAX_VALUE
+        val clamped = targetMs.coerceIn(0L, duration)
+        if (!player.isCurrentMediaItemSeekable &&
+            playerState.activeProviderId.startsWith("offline_") &&
+            activeSession.stream.streamUrl.endsWith(".ts", ignoreCase = true)
+        ) {
+            statusToastLabel = "Re-download older .ts file to enable seeking"
+            bumpControlsTimer()
+            return
+        }
+        playbackController.seekTo(clamped)
+        bumpControlsTimer()
+    }
+
     fun performSkipSegment() {
         val seg = playerState.activeSkipSegment ?: return
         if (seg.label == "Credits" && nextEpisodeObj != null && preloadedNextStream != null) {
             triggerEpisodeTransition(nextEpisodeObj, preloadedNextStream)
         } else {
-            playbackController.seekTo(seg.endMs)
+            performSeekTo(seg.endMs)
         }
     }
 
     fun seekByFromRemote(deltaMs: Long) {
         val player = playbackController.exoPlayer
-        val duration = player.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
-        val target = (player.currentPosition + deltaMs).coerceIn(0L, duration)
+        val duration = player.duration.takeIf { it > 0L }
+            ?: playerState.durationMs.takeIf { it > 0L }
+            ?: Long.MAX_VALUE
+        val basePos = if (isScrubbing) scrubPositionMs else player.currentPosition.coerceAtLeast(0L)
+        val target = (basePos + deltaMs).coerceIn(0L, duration)
+        if (!player.isCurrentMediaItemSeekable &&
+            playerState.activeProviderId.startsWith("offline_") &&
+            activeSession.stream.streamUrl.endsWith(".ts", ignoreCase = true)
+        ) {
+            statusToastLabel = "Re-download older .ts file to enable seeking"
+            bumpControlsTimer()
+            return
+        }
         playbackController.seekTo(target)
         val arrow = if (deltaMs >= 0) "⏩ +" else "⏪ -"
         val total = if (duration == Long.MAX_VALUE) "" else " / ${formatPlayerTime(duration)}"
         statusToastLabel = "$arrow${abs(deltaMs) / 1000}s   ${formatPlayerTime(target)}$total"
+        bumpControlsTimer()
     }
 
     fun togglePlayPause() {
         val player = playbackController.exoPlayer
         if (player.isPlaying) player.pause() else player.play()
+        bumpControlsTimer()
     }
 
     fun openSettingsSheet(tab: String) {
@@ -516,7 +664,6 @@ fun PlayerScreen(
         }
         val isDown = ev.action == KeyEvent.ACTION_DOWN
         val isFirstPress = isDown && ev.repeatCount == 0
-        val playerView = playerViewHolder[0]
         // Holding left/right seeks faster the longer you hold
         val seekStep = when {
             ev.repeatCount >= 20 -> 60_000L
@@ -529,18 +676,20 @@ fun PlayerScreen(
             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_HEADSETHOOK -> {
                 if (isFirstPress) {
                     togglePlayPause()
-                    playerView?.showController()
                 }
                 return@handler true
             }
             KeyEvent.KEYCODE_MEDIA_PLAY -> {
-                if (isFirstPress) playbackController.exoPlayer.play()
+                if (isFirstPress) {
+                    playbackController.exoPlayer.play()
+                    bumpControlsTimer()
+                }
                 return@handler true
             }
             KeyEvent.KEYCODE_MEDIA_PAUSE -> {
                 if (isFirstPress) {
                     playbackController.exoPlayer.pause()
-                    playerView?.showController()
+                    bumpControlsTimer()
                 }
                 return@handler true
             }
@@ -574,8 +723,6 @@ fun PlayerScreen(
             }
         }
 
-        // (Back is handled by the BackHandler composables, not here.)
-
         // ---- "Connecting servers..." overlay: let other keys pass through ----
         if (isResolvingOverlay) {
             return@handler false
@@ -586,10 +733,32 @@ fun PlayerScreen(
             return@handler false
         }
 
-        // ---- Control bar visible: arrows move between buttons; any key keeps it up ----
-        val barVisible = controllerVisible || (playerView?.isControllerFullyVisible == true)
-        if (barVisible) {
-            if (isDown) playerView?.showController()
+        // ---- Control bar visible: arrows move between buttons; any key keeps timer alive ----
+        if (controllerVisible) {
+            if (isDown) bumpControlsTimer()
+            if (isTv && !controlsHaveFocus) {
+                return@handler when (ev.keyCode) {
+                    KeyEvent.KEYCODE_DPAD_CENTER,
+                    KeyEvent.KEYCODE_ENTER,
+                    KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                        if (isFirstPress) {
+                            togglePlayPause()
+                            runCatching { playPauseFocusRequester.requestFocus() }
+                        }
+                        true
+                    }
+                    KeyEvent.KEYCODE_DPAD_LEFT,
+                    KeyEvent.KEYCODE_DPAD_RIGHT,
+                    KeyEvent.KEYCODE_DPAD_UP,
+                    KeyEvent.KEYCODE_DPAD_DOWN -> {
+                        if (isDown) {
+                            runCatching { playPauseFocusRequester.requestFocus() }
+                        }
+                        true
+                    }
+                    else -> false
+                }
+            }
             return@handler false
         }
 
@@ -609,16 +778,13 @@ fun PlayerScreen(
                         skipOverlayVisible -> performSkipSegment()
                         upNextOverlayVisible && nextEpisodeObj != null ->
                             triggerEpisodeTransition(nextEpisodeObj, preloadedNextStream)
-                        else -> {
-                            togglePlayPause()
-                            playerView?.showController()
-                        }
+                        else -> togglePlayPause()
                     }
                 }
                 true
             }
             KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_MENU -> {
-                if (isFirstPress) playerView?.showController()
+                if (isFirstPress) bumpControlsTimer()
                 true
             }
             KeyEvent.KEYCODE_INFO -> {
@@ -638,13 +804,7 @@ fun PlayerScreen(
         }
     }
 
-    // Back button handling. Uses Compose's BackHandler (not the raw key router) because on
-    // newer Android the Back button is delivered through the back-press dispatcher and never
-    // reaches dispatchKeyEvent — which is why Back was closing the whole player instead of
-    // just the settings panel or the control bar.
-    // Priority: settings panel first, then the "connecting..." overlay, then the control bar.
-    // Only when NONE of those is showing does Back actually leave the player.
-    val controllerShowing = controllerVisible || (playerViewHolder[0]?.isControllerFullyVisible == true)
+    // Back button handling
     BackHandler(enabled = showRightSettingsSheet) {
         if (settingsTab != "Main") settingsTab = "Main" else showRightSettingsSheet = false
     }
@@ -653,8 +813,26 @@ fun PlayerScreen(
         ServiceLocator.streamResolver.cancelActive()
         isResolvingOverlay = false
     }
-    BackHandler(enabled = !showRightSettingsSheet && !isResolvingOverlay && controllerShowing) {
-        playerViewHolder[0]?.hideController()
+    BackHandler(enabled = !showRightSettingsSheet && !isResolvingOverlay && controllerVisible) {
+        controllerVisible = false
+    }
+
+    // Clear focus & scrubbing flags when overlay hides; request Play/Pause focus whenever TV overlay appears
+    LaunchedEffect(controllerVisible) {
+        if (!controllerVisible) {
+            controlsHaveFocus = false
+            isScrubbing = false
+        }
+    }
+    LaunchedEffect(controllerVisible, showRightSettingsSheet, isResolvingOverlay, isCasting, isTv) {
+        if (isTv && controllerVisible && !showRightSettingsSheet && !isResolvingOverlay && !isCasting) {
+            var attempts = 0
+            while (attempts < 12 && controllerVisible && !showRightSettingsSheet && !isResolvingOverlay && !isCasting && !controlsHaveFocus) {
+                runCatching { playPauseFocusRequester.requestFocus() }
+                delay(50)
+                attempts++
+            }
+        }
     }
 
     // Settings panel: put the remote on its first option whenever it opens / changes page
@@ -662,114 +840,46 @@ fun PlayerScreen(
     LaunchedEffect(showRightSettingsSheet, settingsTab) {
         if (showRightSettingsSheet) {
             sheetWasOpen = true
-            delay(250)
-            runCatching { sheetFirstFocus.requestFocus() }
+            var attempts = 0
+            while (attempts < 10 && showRightSettingsSheet) {
+                if (runCatching { sheetFirstFocus.requestFocus() }.isSuccess) break
+                delay(50)
+                attempts++
+            }
         } else if (sheetWasOpen) {
             sheetWasOpen = false
-            // Panel closed: hand focus back to the player's control bar
             delay(150)
-            playerViewHolder[0]?.let { pv ->
-                pv.requestFocus()
-                pv.showController()
-            }
+            bumpControlsTimer()
+            if (isTv) runCatching { playPauseFocusRequester.requestFocus() }
         }
     }
 
-    // Gives each focusable button in ExoPlayer's control bar a soft glow + gentle zoom
-    // while the remote is on it, so you can always see which button you're on.
-    fun applyRemoteFocusRings(root: View) {
-        if (root is ViewGroup) {
-            for (i in 0 until root.childCount) applyRemoteFocusRings(root.getChildAt(i))
-        }
-        // Leave the seek/progress bar with its native look — a highlight box around it
-        // looked like a glitch. Only the round icon buttons get the glow.
-        if (root === playerViewHolder[0] || !root.isFocusable ||
-            root is androidx.media3.ui.TimeBar || styledViews.containsKey(root)
-        ) return
-        styledViews[root] = root.background
-        val previousListener = root.onFocusChangeListener
-        root.setOnFocusChangeListener { v, hasFocus ->
-            if (hasFocus) {
-                v.background = playerFocusRing(v.context)
-                v.animate().scaleX(1.12f).scaleY(1.12f).setDuration(120).start()
-            } else {
-                v.background = styledViews[v]
-                v.animate().scaleX(1f).scaleY(1f).setDuration(120).start()
-            }
-            previousListener?.onFocusChange(v, hasFocus)
-        }
-        if (root.hasFocus()) {
-            root.background = playerFocusRing(root.context)
+    // Auto-hide controls after 4.5s of playback inactivity
+    LaunchedEffect(controllerVisible, controllerInteractionTick, playerState.isPlaying, isScrubbing, showRightSettingsSheet, isResolvingOverlay) {
+        if (controllerVisible && playerState.isPlaying && !isScrubbing && !showRightSettingsSheet && !isResolvingOverlay) {
+            delay(4500L)
+            controllerVisible = false
         }
     }
 
-    fun bindPlayerViewButtons(playerView: PlayerView) {
-        playerView.findViewById<View>(androidx.media3.ui.R.id.exo_settings)?.setOnClickListener {
-            settingsTab = "Main"
-            showRightSettingsSheet = true
+    val lastBound = remember {
+        object {
+            var resizeMode = -1
         }
-        val subBtn = playerView.findViewById<View>(androidx.media3.ui.R.id.exo_subtitle)
-        subBtn?.apply {
-            isEnabled = true
-            alpha = 1f
-            setOnClickListener {
-                settingsTab = "Captions"
-                showRightSettingsSheet = true
-            }
-        }
-
-        playerView.findViewById<View>(androidx.media3.ui.R.id.exo_next)?.apply {
-            val hasNext = media.isSeries && nextEpisodeObj != null
-            visibility = if (media.isSeries) View.VISIBLE else View.GONE
-            isEnabled = hasNext
-            isClickable = hasNext
-            alpha = if (hasNext) 1.0f else 0.35f
-            setOnClickListener {
-                if (hasNext && nextEpisodeObj != null) {
-                    triggerEpisodeTransition(nextEpisodeObj, preloadedNextStream)
-                }
-            }
-        }
-
-        playerView.findViewById<View>(androidx.media3.ui.R.id.exo_prev)?.apply {
-            val hasPrev = media.isSeries && prevEpisodeObj != null
-            visibility = if (media.isSeries) View.VISIBLE else View.GONE
-            isEnabled = hasPrev
-            isClickable = hasPrev
-            alpha = if (hasPrev) 1.0f else 0.35f
-            setOnClickListener {
-                if (hasPrev && prevEpisodeObj != null) {
-                    triggerEpisodeTransition(prevEpisodeObj, null)
-                }
-            }
-        }
-
-        val parentGroup = subBtn?.parent as? ViewGroup
-        if (parentGroup != null && parentGroup.findViewWithTag<View>("custom_zoom_btn") == null) {
-            val zoomBtn = TextView(playerView.context).apply {
-                tag = "custom_zoom_btn"
-                text = "⛶"
-                setTextColor(AndroidColor.WHITE)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-                gravity = Gravity.CENTER
-                val padH = (10 * playerView.context.resources.displayMetrics.density).toInt()
-                setPadding(padH, 0, padH, 0)
-                isClickable = true
-                isFocusable = true
-                setOnClickListener {
-                    statusToastLabel = playbackController.cycleResizeMode()
-                }
-            }
-            val subIndex = parentGroup.indexOfChild(subBtn)
-            val lp = subBtn.layoutParams ?: LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-            parentGroup.addView(zoomBtn, subIndex, lp)
-        }
-
-        applyRemoteFocusRings(playerView)
     }
+    var activeCues by remember { mutableStateOf(playbackController.exoPlayer.currentCues.cues) }
+    DisposableEffect(playbackController.exoPlayer) {
+        val player = playbackController.exoPlayer
+        val cueListener = object : Player.Listener {
+            override fun onCues(cueGroup: CueGroup) {
+                activeCues = cueGroup.cues
+            }
+        }
+        player.addListener(cueListener)
+        onDispose { player.removeListener(cueListener) }
+    }
+
+    var surfaceWidthPx by remember { mutableIntStateOf(1) }
 
     Box(
         modifier = Modifier
@@ -779,31 +889,489 @@ fun PlayerScreen(
         AndroidView(
             factory = { ctx ->
                 PlayerView(ctx).apply {
-                    playerViewHolder[0] = this
                     player = playbackController.exoPlayer
-                    useController = true
+                    useController = false
                     resizeMode = playerState.resizeMode
                     keepScreenOn = true
-                    setShowSubtitleButton(true)
-                    setShowNextButton(media.isSeries)
-                    setShowPreviousButton(media.isSeries)
-                    setControllerVisibilityListener(PlayerView.ControllerVisibilityListener { visibility ->
-                        controllerVisible = (visibility == View.VISIBLE)
-                        if (visibility == View.VISIBLE) {
-                            post { bindPlayerViewButtons(this) }
-                        }
-                    })
-                    post { bindPlayerViewButtons(this) }
+                    isFocusable = false
+                    isFocusableInTouchMode = false
+                    descendantFocusability = android.view.ViewGroup.FOCUS_BLOCK_DESCENDANTS
+                    // Hide internal SubtitleView because AspectRatioFrameLayout clips/pushes it off-screen on Zoom/Fill
+                    subtitleView?.visibility = android.view.View.GONE
                 }
             },
             update = { playerView ->
-                playerView.resizeMode = playerState.resizeMode
-                // Default subtitle text fraction is ~0.0533 of view height; scale it.
-                playerView.subtitleView?.setFractionalTextSize(0.0533f * captionScale)
-                playerView.post { bindPlayerViewButtons(playerView) }
+                if (lastBound.resizeMode != playerState.resizeMode) {
+                    lastBound.resizeMode = playerState.resizeMode
+                    playerView.resizeMode = playerState.resizeMode
+                }
+                playerView.subtitleView?.visibility = android.view.View.GONE
             },
             modifier = Modifier.fillMaxSize()
         )
+
+        // Screen-pinned SubtitleView independent of video zoom/stretch/fill
+        val subBottomFraction = if (controllerVisible && !showRightSettingsSheet && !isResolvingOverlay && !isCasting) 0.22f else 0.06f
+        AndroidView(
+            factory = { ctx ->
+                SubtitleView(ctx).apply {
+                    isFocusable = false
+                    isFocusableInTouchMode = false
+                    setApplyEmbeddedStyles(false)
+                    setStyle(
+                        CaptionStyleCompat(
+                            android.graphics.Color.WHITE,
+                            android.graphics.Color.TRANSPARENT,
+                            android.graphics.Color.TRANSPARENT,
+                            CaptionStyleCompat.EDGE_TYPE_OUTLINE,
+                            android.graphics.Color.BLACK,
+                            null
+                        )
+                    )
+                    setFractionalTextSize(0.0533f * captionScale)
+                    setBottomPaddingFraction(subBottomFraction)
+                    setCues(activeCues)
+                }
+            },
+            update = { subView ->
+                subView.setFractionalTextSize(0.0533f * captionScale)
+                subView.setBottomPaddingFraction(subBottomFraction)
+                subView.setCues(activeCues)
+            },
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 16.dp)
+        )
+
+        // Full-screen tap / double-tap surface for toggling controls & quick +/-10s seek
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .onSizeChanged { surfaceWidthPx = it.width.coerceAtLeast(1) }
+                .pointerInput(Unit) {
+                    detectTapGestures(
+                        onTap = {
+                            if (!showRightSettingsSheet && !isResolvingOverlay && !isCasting) {
+                                if (controllerVisible) {
+                                    controllerVisible = false
+                                } else {
+                                    bumpControlsTimer()
+                                }
+                            }
+                        },
+                        onDoubleTap = { offset ->
+                            if (!showRightSettingsSheet && !isResolvingOverlay && !isCasting) {
+                                val relX = offset.x / surfaceWidthPx.toFloat()
+                                when {
+                                    relX < 0.35f -> seekByFromRemote(-10_000L)
+                                    relX > 0.65f -> seekByFromRemote(10_000L)
+                                    else -> togglePlayPause()
+                                }
+                            }
+                        }
+                    )
+                }
+        )
+
+        // Center buffering spinner when stream is loading
+        if (playerState.isBuffering && !isResolvingOverlay && !isCasting) {
+            CircularProgressIndicator(
+                color = Color(0xFFE50914),
+                strokeWidth = 3.dp,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .size(44.dp)
+            )
+        }
+
+        // Native Compose Player Control Overlay (scrim + top bar + center transport + bottom seekbar)
+        AnimatedVisibility(
+            visible = controllerVisible && !showRightSettingsSheet && !isResolvingOverlay && !isCasting,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .onFocusChanged { controlsHaveFocus = it.hasFocus }
+                    .background(
+                        Brush.verticalGradient(
+                            0f to Color(0xB8000000),
+                            0.25f to Color(0x33000000),
+                            0.72f to Color(0x33000000),
+                            1f to Color(0xCC000000)
+                        )
+                    )
+            ) {
+                // Top Bar: Floating Liquid Glass Pill (Back + Title) + Cast
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .padding(horizontal = 18.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .liquidGlass(RoundedCornerShape(50))
+                            .padding(start = 6.dp, end = 16.dp, top = 6.dp, bottom = 6.dp)
+                    ) {
+                        IconButton(
+                            onClick = onBack,
+                            modifier = Modifier
+                                .tvFocusHighlight(CircleShape, focusedScale = 1.12f)
+                                .springPress()
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(Color(0x22FFFFFF))
+                        ) {
+                            Text("←", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                        }
+                        Column(modifier = Modifier.weight(1f, fill = false)) {
+                            Text(
+                                text = media.title,
+                                color = Color.White,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (media.isSeries && activeEpisode != null) {
+                                Text(
+                                    text = "S${activeEpisode.seasonNumber} E${activeEpisode.episodeNumber} • ${activeEpisode.title}",
+                                    color = Color(0xFFB8BCC8),
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                    if (castAvailable) {
+                        Spacer(modifier = Modifier.width(10.dp))
+                        CastButton(connected = isCasting, onClick = openCastPicker)
+                    }
+                }
+
+                // Center Transport Row: Floating Liquid Glass Pills
+                Row(
+                    modifier = Modifier.align(Alignment.Center),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(20.dp)
+                ) {
+                    if (media.isSeries) {
+                        val hasPrev = prevEpisodeObj != null
+                        IconButton(
+                            onClick = {
+                                if (prevEpisodeObj != null) triggerEpisodeTransition(prevEpisodeObj, null)
+                            },
+                            enabled = hasPrev,
+                            modifier = Modifier
+                                .tvFocusHighlight(CircleShape, focusedScale = 1.12f)
+                                .springPress(enabled = hasPrev)
+                                .size(48.dp)
+                                .liquidGlass(CircleShape)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.SkipPrevious,
+                                contentDescription = "Previous Episode",
+                                tint = if (hasPrev) Color.White else Color(0x55FFFFFF),
+                                modifier = Modifier.size(28.dp)
+                            )
+                        }
+                    }
+
+                    IconButton(
+                        onClick = { seekByFromRemote(-10_000L) },
+                        modifier = Modifier
+                            .tvFocusHighlight(CircleShape, focusedScale = 1.12f)
+                            .springPress()
+                            .size(54.dp)
+                            .liquidGlass(CircleShape)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Replay10,
+                            contentDescription = "Rewind 10 seconds",
+                            tint = Color.White,
+                            modifier = Modifier.size(30.dp)
+                        )
+                    }
+
+                    IconButton(
+                        onClick = { togglePlayPause() },
+                        modifier = Modifier
+                            .focusRequester(playPauseFocusRequester)
+                            .tvFocusHighlight(CircleShape, focusedScale = 1.12f)
+                            .springPress()
+                            .size(68.dp)
+                            .whiteGlossPill(CircleShape, elevation = 16.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (playerState.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                            contentDescription = if (playerState.isPlaying) "Pause" else "Play",
+                            tint = Color(0xFF09090D),
+                            modifier = Modifier.size(36.dp)
+                        )
+                    }
+
+                    IconButton(
+                        onClick = { seekByFromRemote(10_000L) },
+                        modifier = Modifier
+                            .tvFocusHighlight(CircleShape, focusedScale = 1.12f)
+                            .springPress()
+                            .size(54.dp)
+                            .liquidGlass(CircleShape)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Forward10,
+                            contentDescription = "Forward 10 seconds",
+                            tint = Color.White,
+                            modifier = Modifier.size(30.dp)
+                        )
+                    }
+
+                    if (media.isSeries) {
+                        val hasNext = nextEpisodeObj != null
+                        IconButton(
+                            onClick = {
+                                if (nextEpisodeObj != null) triggerEpisodeTransition(nextEpisodeObj, preloadedNextStream)
+                            },
+                            enabled = hasNext,
+                            modifier = Modifier
+                                .tvFocusHighlight(CircleShape, focusedScale = 1.12f)
+                                .springPress(enabled = hasNext)
+                                .size(48.dp)
+                                .liquidGlass(CircleShape)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.SkipNext,
+                                contentDescription = "Next Episode",
+                                tint = if (hasNext) Color.White else Color(0x55FFFFFF),
+                                modifier = Modifier.size(28.dp)
+                            )
+                        }
+                    }
+                }
+
+                // Bottom Bar: Floating Liquid Glass Control Dock
+                val totalDurMs = playerState.durationMs.coerceAtLeast(0L)
+                val safeDurMs = totalDurMs.coerceAtLeast(1L)
+                val displayedPosMs = if (isScrubbing) scrubPositionMs else playerState.currentPositionMs.coerceIn(0L, safeDurMs)
+
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .padding(horizontal = 18.dp, vertical = 14.dp)
+                        .liquidGlass(RoundedCornerShape(26.dp), elevated = true)
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (isScrubbing) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.CenterHorizontally)
+                                .liquidGlass(RoundedCornerShape(50), elevated = true)
+                                .padding(horizontal = 12.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = formatPlayerTime(displayedPosMs),
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        }
+                    }
+                    if (isTv) {
+                        val fraction = (displayedPosMs.toFloat() / safeDurMs.toFloat()).coerceIn(0f, 1f)
+                        BoxWithConstraints(
+                            contentAlignment = Alignment.CenterStart,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(28.dp)
+                                .tvFocusHighlight(RoundedCornerShape(50), focusedScale = 1.02f)
+                                .padding(horizontal = 8.dp)
+                                .focusable()
+                                .onPreviewKeyEvent { ev ->
+                                    if (ev.type == KeyEventType.KeyDown) {
+                                        when (ev.key) {
+                                            Key.DirectionLeft -> {
+                                                seekByFromRemote(-10_000L)
+                                                true
+                                            }
+                                            Key.DirectionRight -> {
+                                                seekByFromRemote(10_000L)
+                                                true
+                                            }
+                                            Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> {
+                                                togglePlayPause()
+                                                true
+                                            }
+                                            else -> false
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                }
+                        ) {
+                            val trackWidth = (maxWidth - 12.dp).coerceAtLeast(1.dp)
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(5.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(Color(0x45FFFFFF))
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(fraction)
+                                        .fillMaxHeight()
+                                        .background(Color(0xFFFF2438))
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .offset(x = trackWidth * fraction)
+                                    .size(12.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.White)
+                            )
+                        }
+                    } else {
+                        Slider(
+                            value = displayedPosMs.toFloat().coerceIn(0f, safeDurMs.toFloat()),
+                            onValueChange = { raw ->
+                                isScrubbing = true
+                                scrubPositionMs = raw.toLong()
+                                controllerInteractionTick++
+                            },
+                            onValueChangeFinished = {
+                                performSeekTo(scrubPositionMs)
+                                isScrubbing = false
+                            },
+                            valueRange = 0f..safeDurMs.toFloat(),
+                            enabled = totalDurMs > 0L,
+                            colors = SliderDefaults.colors(
+                                thumbColor = Color.White,
+                                activeTrackColor = Color(0xFFFF2438),
+                                inactiveTrackColor = Color(0x45FFFFFF),
+                                disabledThumbColor = Color(0x88FFFFFF),
+                                disabledActiveTrackColor = Color(0x88E50914),
+                                disabledInactiveTrackColor = Color(0x33FFFFFF)
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(28.dp)
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                text = "${formatPlayerTime(displayedPosMs)} / ${if (totalDurMs > 0L) formatPlayerTime(totalDurMs) else "--:--"}",
+                                color = Color.White,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                            Text(
+                                text = playerState.activeServerLabel,
+                                color = Color(0xFFD0D4DE),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .background(Color(0x24FFFFFF))
+                                    .border(1.dp, Color(0x26FFFFFF), RoundedCornerShape(50))
+                                    .padding(horizontal = 10.dp, vertical = 3.dp)
+                            )
+                        }
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            IconButton(
+                                onClick = {
+                                    statusToastLabel = playbackController.cycleResizeMode()
+                                    bumpControlsTimer()
+                                },
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .tvFocusHighlight(CircleShape, focusedScale = 1.12f)
+                                    .springPress()
+                                    .clip(CircleShape)
+                                    .background(Color(0x22FFFFFF))
+                                    .border(1.dp, Color(0x2EFFFFFF), CircleShape)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.AspectRatio,
+                                    contentDescription = "Zoom / Aspect Ratio",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    bumpControlsTimer()
+                                    openSettingsSheet("Captions")
+                                },
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .tvFocusHighlight(CircleShape, focusedScale = 1.12f)
+                                    .springPress()
+                                    .clip(CircleShape)
+                                    .background(Color(0x22FFFFFF))
+                                    .border(1.dp, Color(0x2EFFFFFF), CircleShape)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.ClosedCaption,
+                                    contentDescription = "Captions",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    bumpControlsTimer()
+                                    openSettingsSheet("Main")
+                                },
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .tvFocusHighlight(CircleShape, focusedScale = 1.12f)
+                                    .springPress()
+                                    .clip(CircleShape)
+                                    .background(Color(0x22FFFFFF))
+                                    .border(1.dp, Color(0x2EFFFFFF), CircleShape)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Settings,
+                                    contentDescription = "Player Settings",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         AnimatedVisibility(
             visible = statusToastLabel != null,
@@ -813,62 +1381,17 @@ fun PlayerScreen(
                 .align(Alignment.TopCenter)
                 .padding(top = 24.dp)
         ) {
-            Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = Color(0xCC181818),
-                border = BorderStroke(1.dp, Color(0xFFE50914))
+            Box(
+                modifier = Modifier
+                    .liquidGlass(RoundedCornerShape(50), elevated = true)
+                    .padding(horizontal = 18.dp, vertical = 9.dp)
             ) {
                 Text(
                     text = statusToastLabel ?: "",
                     color = Color.White,
                     fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                    fontWeight = FontWeight.Bold
                 )
-            }
-        }
-
-        AnimatedVisibility(
-            visible = controllerVisible && !showRightSettingsSheet,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier
-                .align(Alignment.TopStart)
-                .padding(horizontal = 20.dp, vertical = 16.dp)
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                IconButton(
-                    onClick = onBack,
-                    modifier = Modifier
-                        .tvFocusHighlight(RoundedCornerShape(20.dp), focusedScale = 1.12f)
-                        .size(40.dp)
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(Color(0x66000000))
-                ) {
-                    Text("←", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
-                }
-                Column {
-                    Text(
-                        text = media.title,
-                        color = Color.White,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    if (media.isSeries && activeEpisode != null) {
-                        Text(
-                            text = "S${activeEpisode.seasonNumber} E${activeEpisode.episodeNumber} • ${activeEpisode.title}",
-                            color = Color.LightGray,
-                            fontSize = 13.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
             }
         }
 
@@ -878,23 +1401,26 @@ fun PlayerScreen(
             exit = fadeOut(),
             modifier = Modifier
                 .align(Alignment.BottomEnd)
-                .padding(end = 24.dp, bottom = 138.dp)
+                .padding(end = 24.dp, bottom = 148.dp)
         ) {
             val seg = playerState.activeSkipSegment
             if (seg != null) {
-                Button(
-                    onClick = { performSkipSegment() },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xE6222222)),
-                    border = BorderStroke(1.5.dp, Color.White),
-                    shape = RoundedCornerShape(8.dp),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                    modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))
+                Box(
+                    modifier = Modifier
+                        .tvFocusHighlight(RoundedCornerShape(50))
+                        .springPress()
+                        .liquidGlass(RoundedCornerShape(50), elevated = true)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) { performSkipSegment() }
+                        .padding(horizontal = 18.dp, vertical = 10.dp)
                 ) {
                     Text(
                         text = if (isTv) "⏭ Skip ${seg.label}  (press OK)" else "⏭ Skip ${seg.label}",
                         color = Color.White,
                         fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold
+                        fontWeight = FontWeight.ExtraBold
                     )
                 }
             }
@@ -911,12 +1437,11 @@ fun PlayerScreen(
             exit = fadeOut(),
             modifier = Modifier
                 .align(Alignment.BottomEnd)
-                .padding(end = 24.dp, bottom = 78.dp)
+                .padding(end = 24.dp, bottom = 86.dp)
         ) {
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = Color(0xEE181818),
-                border = BorderStroke(1.5.dp, Color(0xFFE50914))
+            Box(
+                modifier = Modifier
+                    .liquidGlass(RoundedCornerShape(22.dp), elevated = true)
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
@@ -934,26 +1459,30 @@ fun PlayerScreen(
                         if (nextEpisodeObj != null) {
                             Text(
                                 text = "S${nextEpisodeObj.seasonNumber} E${nextEpisodeObj.episodeNumber} • ${nextEpisodeObj.title}",
-                                color = Color.LightGray,
+                                color = Color(0xFFB8BCC8),
                                 fontSize = 11.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
-                    Button(
-                        onClick = {
-                            if (nextEpisodeObj != null) {
-                                triggerEpisodeTransition(nextEpisodeObj, preloadedNextStream)
-                            }
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE50914)),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    Box(
+                        contentAlignment = Alignment.Center,
                         modifier = Modifier
                             .tvFocusHighlight(RoundedCornerShape(50))
-                            .height(34.dp)
+                            .springPress()
+                            .accentGlassPill(RoundedCornerShape(50), elevation = 8.dp)
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) {
+                                if (nextEpisodeObj != null) {
+                                    triggerEpisodeTransition(nextEpisodeObj, preloadedNextStream)
+                                }
+                            }
+                            .padding(horizontal = 14.dp, vertical = 8.dp)
                     ) {
-                        Text("⏭ Next Episode", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Text("⏭ Next Episode", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold)
                     }
                 }
             }
@@ -968,7 +1497,8 @@ fun PlayerScreen(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color(0x55000000))
+                    .onFocusChanged { controlsHaveFocus = it.hasFocus }
+                    .background(Color(0x66000000))
                     // Tap outside closes the panel (pointerInput so the remote can't land on it)
                     .pointerInput(Unit) { detectTapGestures { showRightSettingsSheet = false } }
             )
@@ -976,20 +1506,24 @@ fun PlayerScreen(
 
         AnimatedVisibility(
             visible = showRightSettingsSheet,
-            enter = slideInHorizontally(initialOffsetX = { it }),
+            enter = slideInHorizontally(
+                initialOffsetX = { it },
+                animationSpec = spring(dampingRatio = 0.76f, stiffness = 400f)
+            ),
             exit = slideOutHorizontally(targetOffsetX = { it }),
             modifier = Modifier
                 .align(Alignment.CenterEnd)
                 .fillMaxHeight()
+                .padding(12.dp)
         ) {
             Column(
                 modifier = Modifier
-                    .width(310.dp)
+                    .width(304.dp)
                     .fillMaxHeight()
-                    .background(Color(0xF2161616))
+                    .liquidGlass(RoundedCornerShape(24.dp), elevated = true)
                     .pointerInput(Unit) { detectTapGestures { } }
-                    .padding(horizontal = 20.dp, vertical = 18.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -998,18 +1532,21 @@ fun PlayerScreen(
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         if (settingsTab != "Main") {
                             Text(
                                 text = "←",
                                 color = Color.White,
-                                fontSize = 20.sp,
+                                fontSize = 18.sp,
                                 fontWeight = FontWeight.Bold,
                                 modifier = Modifier
                                     .tvFocusHighlight(RoundedCornerShape(8.dp))
                                     .clip(RoundedCornerShape(8.dp))
-                                    .clickable { settingsTab = "Main" }
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null
+                                    ) { settingsTab = "Main" }
                                     .padding(horizontal = 6.dp)
                             )
                         }
@@ -1023,37 +1560,47 @@ fun PlayerScreen(
                                 else -> "Settings"
                             },
                             color = Color.White,
-                            fontSize = 19.sp,
-                            fontWeight = FontWeight.Bold
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.ExtraBold
                         )
                     }
                     Text(
                         text = "✕",
                         color = Color.White,
-                        fontSize = 20.sp,
+                        fontSize = 17.sp,
                         modifier = Modifier
-                            .tvFocusHighlight(RoundedCornerShape(16.dp))
-                            .clip(RoundedCornerShape(16.dp))
-                            .clickable { showRightSettingsSheet = false }
-                            .padding(6.dp)
+                            .tvFocusHighlight(CircleShape)
+                            .springPress()
+                            .clip(CircleShape)
+                            .background(Color(0x1EFFFFFF))
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) { showRightSettingsSheet = false }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
                     )
                 }
-
-                Spacer(modifier = Modifier.height(4.dp))
 
                 when (settingsTab) {
                     "Main" -> {
                         LazyColumn(
-                            verticalArrangement = Arrangement.spacedBy(18.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                             modifier = Modifier.fillMaxSize()
                         ) {
                             item {
+                                val qualitySummary = playerState.currentVideoResolutionLabel?.let { playing ->
+                                    if (playerState.selectedQuality.shortLabel == "Auto" || playerState.selectedQuality.shortLabel == "Highest") {
+                                        "${playerState.selectedQuality.shortLabel} · $playing"
+                                    } else {
+                                        playerState.selectedQuality.shortLabel
+                                    }
+                                } ?: playerState.selectedQuality.shortLabel
                                 RightDrawerMainItem(
                                     modifier = Modifier.focusRequester(sheetFirstFocus),
                                     iconText = "HD",
                                     isBoxedIcon = true,
                                     title = "Quality",
-                                    subtitle = playerState.selectedQuality.shortLabel
+                                    subtitle = qualitySummary
                                 ) { settingsTab = "Quality" }
                             }
                             item {
@@ -1092,7 +1639,7 @@ fun PlayerScreen(
                                 RightDrawerMainItem(
                                     iconText = "⏭",
                                     isBoxedIcon = false,
-                                    title = "Auto-Skip Intro/Outro",
+                                    title = "Auto-Skip",
                                     subtitle = if (autoSkipEnabled) "Enabled" else "Disabled"
                                 ) {
                                     autoSkipEnabled = !autoSkipEnabled
@@ -1127,10 +1674,10 @@ fun PlayerScreen(
 
                     "Quality" -> {
                         LazyColumn(
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp),
                             modifier = Modifier.fillMaxSize()
                         ) {
-                            itemsIndexed(VIDEO_QUALITY_OPTIONS) { qIdx, qOpt ->
+                            itemsIndexed(playerState.availableQualities) { qIdx, qOpt ->
                                 RightDrawerSubOption(
                                     modifier = if (qIdx == 0) Modifier.focusRequester(sheetFirstFocus) else Modifier,
                                     label = qOpt.label,
@@ -1146,7 +1693,7 @@ fun PlayerScreen(
                     "Audio" -> {
                         val audioModes = listOf("Default (Original Audio)", "English Boost")
                         LazyColumn(
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp),
                             modifier = Modifier.fillMaxSize()
                         ) {
                             itemsIndexed(audioModes) { aIdx, mode ->
@@ -1164,7 +1711,7 @@ fun PlayerScreen(
 
                     "Captions" -> {
                         LazyColumn(
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp),
                             modifier = Modifier.fillMaxSize()
                         ) {
                             item {
@@ -1197,6 +1744,16 @@ fun PlayerScreen(
                                     settingsTab = "Main"
                                 }
                             }
+                            if (com.victor.stream.player.SubDlSubtitles.isConfigured && !media.isAnime) {
+                                item {
+                                    RightDrawerSubOption(
+                                        label = if (subdlSearching) "Searching SubDL\u2026" else "\uD83D\uDD0D  Find more subtitles (SubDL)",
+                                        isSelected = false
+                                    ) {
+                                        searchSubDl(manual = true)
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -1210,7 +1767,7 @@ fun PlayerScreen(
                             2.0f to "2.0x"
                         )
                         LazyColumn(
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp),
                             modifier = Modifier.fillMaxSize()
                         ) {
                             itemsIndexed(speeds) { sIdx, (spdVal, spdText) ->
@@ -1228,7 +1785,7 @@ fun PlayerScreen(
 
                     "Servers" -> {
                         LazyColumn(
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp),
                             modifier = Modifier.fillMaxSize()
                         ) {
                             itemsIndexed(candidateServersList) { svIdx, candidate: ServerCandidate ->
@@ -1306,6 +1863,22 @@ fun PlayerScreen(
                     .padding(horizontal = 14.dp, vertical = 6.dp)
             )
         }
+
+        if (isCasting) {
+            CastingOverlay(
+                media = media,
+                episode = activeEpisode,
+                onStopCasting = {
+                    // Carry on playing on the phone from where the TV was
+                    val pos = CastController.stop()
+                    playbackController.exoPlayer.seekTo(pos)
+                    playbackController.exoPlayer.play()
+                }
+            )
+        }
+        if (showCastPicker) {
+            CastDevicePickerDialog(onDismiss = { showCastPicker = false })
+        }
     }
 }
 
@@ -1321,37 +1894,55 @@ fun RightDrawerMainItem(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .tvFocusHighlight(RoundedCornerShape(8.dp), focusedScale = 1.03f)
-            .clip(RoundedCornerShape(8.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 6.dp, vertical = 4.dp),
+            .tvFocusHighlight(RoundedCornerShape(14.dp), focusedScale = 1.03f)
+            .springPress()
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0x14FFFFFF))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick
+            )
+            .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(16.dp)
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         if (isBoxedIcon) {
             Box(
                 modifier = Modifier
-                    .size(width = 28.dp, height = 22.dp)
-                    .border(1.5.dp, Color.White, RoundedCornerShape(4.dp)),
+                    .size(width = 24.dp, height = 19.dp)
+                    .border(1.3.dp, Color.White, RoundedCornerShape(4.dp)),
                 contentAlignment = Alignment.Center
             ) {
-                Text(text = iconText, color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
+                Text(text = iconText, color = Color.White, fontSize = 9.sp, fontWeight = FontWeight.ExtraBold)
             }
         } else {
             Box(
-                modifier = Modifier.size(width = 28.dp, height = 22.dp),
+                modifier = Modifier.size(width = 24.dp, height = 19.dp),
                 contentAlignment = Alignment.Center
             ) {
-                Text(text = iconText, color = Color.White, fontSize = 16.sp)
+                Text(text = iconText, color = Color.White, fontSize = 14.sp)
             }
         }
-        Column(modifier = Modifier.weight(1f)) {
-            Text(text = title, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Medium)
-            if (subtitle.isNotBlank()) {
-                Text(text = subtitle, color = Color.Gray, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
+        Text(
+            text = title,
+            color = Color.White,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            modifier = Modifier.weight(1f)
+        )
+        if (subtitle.isNotBlank()) {
+            Text(
+                text = subtitle,
+                color = Color(0xFFB8BCC8),
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 110.dp)
+            )
         }
-        Text(text = "›", color = Color.Gray, fontSize = 22.sp, fontWeight = FontWeight.Light)
+        Text(text = "›", color = Color(0xFF9EA3B0), fontSize = 18.sp, fontWeight = FontWeight.Light)
     }
 }
 
@@ -1365,25 +1956,34 @@ fun RightDrawerSubOption(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .tvFocusHighlight(RoundedCornerShape(8.dp), focusedScale = 1.03f)
-            .clip(RoundedCornerShape(8.dp))
-            .background(if (isSelected) Color(0xFF2B2B2B) else Color.Transparent)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .tvFocusHighlight(RoundedCornerShape(14.dp), focusedScale = 1.03f)
+            .springPress()
+            .clip(RoundedCornerShape(14.dp))
+            .background(if (isSelected) Color(0x28FFFFFF) else Color(0x0DFFFFFF))
+            .then(
+                if (isSelected) Modifier.border(1.dp, Color(0x40FFFFFF), RoundedCornerShape(14.dp))
+                else Modifier
+            )
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick
+            )
+            .padding(horizontal = 12.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
             text = label,
             color = if (isSelected) Color.White else Color.LightGray,
-            fontSize = 14.sp,
+            fontSize = 13.sp,
             fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f)
         )
         if (isSelected) {
-            Text(text = "✓", color = Color(0xFFE50914), fontSize = 16.sp, fontWeight = FontWeight.Bold)
+            Text(text = "✓", color = Color(0xFFFF2438), fontSize = 15.sp, fontWeight = FontWeight.Black)
         }
     }
 }
