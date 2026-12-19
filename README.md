@@ -9,7 +9,8 @@
 </p>
 
 <p align="center">
-  <img src="<img width="781" height="433" alt="Screenshot 2026-12-18 180240" src="https://github.com/user-attachments/assets/7e6cf0ea-2eae-4938-810f-f791fbcac4cc" />
+  <img src="<img width="1561" height="865" alt="image" src="https://github.com/user-attachments/assets/c83e3d70-82c6-46d5-9f24-f5b0af4d7174" />
+" />
 " />
 " />
 </p>
