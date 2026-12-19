@@ -9,7 +9,8 @@
 </p>
 
 <p align="center">
-  <img src="file:///C:/Users/Z/Downloads/stream_github_banner.html" />
+  <img src="<img width="781" height="433" alt="image" src="https://github.com/user-attachments/assets/2a49c2df-01f4-491e-8167-57a327ca7a82" />
+" />
 </p>
 
 ---
