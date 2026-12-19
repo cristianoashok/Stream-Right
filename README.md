@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://github.com/user-attachments/assets/0b666769-9f37-43c6-9774-5b9d134ce9ac" width="900" alt="Stream Showcase Hero" />
+  <img src="file:///C:/Users/Z/Downloads/stream_github_banner.html" />
 </p>
 
 ---
@@ -62,19 +62,6 @@ app/src/main/java/com/victor/stream/
 └── ui/          # Compose screens, LiquidGlass, DownloadUi, PlayerScreen, CastUi, TvFocus
 ```
 
----
-
-## Android TV Banner & App Screenshots
-
-<p align="center">
-  <img src="app/src/main/res/drawable-xhdpi/tv_banner.png" width="320" alt="Stream Android TV Banner" />
-</p>
-
-<p align="center">
-  <img src="https://github.com/user-attachments/assets/790223e4-be97-43c6-9774-5b9d16cb1f2a" width="720" alt="Stream Mobile Screenshots" />
-</p>
-
----
 
 ## Getting Started & Setup
 
